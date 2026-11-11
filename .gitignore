@@ -1,0 +1,22 @@
+# Runtime and local build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.idea/
+.vscode/
+.DS_Store
+# Never commit recordings
+*.mp3
+*.ogg
+*.wav
+*.flac
+# Local environment, tokens and credentials
+.env
+.env.*
+*.pem
+*.key
