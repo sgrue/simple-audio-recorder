@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.1.6"
+__version__ = "1.1.8"
 
 import datetime as dt
 import math
@@ -672,7 +672,6 @@ class SimpleAudioRecorder(QMainWindow):
         content.addWidget(description)
 
         for title, url in (
-            ('GitHub profile — sgrue', 'https://github.com/sgrue'),
             ('Project repository', 'https://github.com/sgrue/simple-audio-recorder'),
             ('Report an issue', 'https://github.com/sgrue/simple-audio-recorder/issues'),
         ):
@@ -683,11 +682,6 @@ class SimpleAudioRecorder(QMainWindow):
             link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
             link.setWordWrap(True)
             content.addWidget(link)
-
-        note = QLabel('Repository and issues are available to authorized users while private.')
-        note.setObjectName('aboutDetail')
-        note.setWordWrap(True)
-        content.addWidget(note)
 
         close = QPushButton('Close')
         close.setFixedWidth(90)
