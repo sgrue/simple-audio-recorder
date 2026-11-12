@@ -22,7 +22,7 @@ fi
 # Only touch files created by the installer. Leave all unknown files untouched.
 rm -f -- "$DESKTOP_FILE" "$ICON_FILE"
 if [[ -d "$APP_DIR" && ! -L "$APP_DIR" ]]; then
-  rm -f -- "$APP_DIR/simple_audio_recorder.py" "$APP_DIR/requirements.txt" "$APP_DIR/launch.sh"
+  rm -f -- "$APP_DIR/simple_audio_recorder.py" "$APP_DIR/requirements.txt" "$APP_DIR/launch.sh" "$APP_DIR/.python-interpreter"
   if [[ -d "$APP_DIR/.venv" && ! -L "$APP_DIR/.venv" ]]; then
     rm -rf -- "$APP_DIR/.venv"
   fi

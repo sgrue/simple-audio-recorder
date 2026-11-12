@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.1.8"
+__version__ = "1.2.0"
 
 import datetime as dt
 import math
@@ -15,8 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QUrl
 
-# The GStreamer Python bindings are provided by the Linux distribution, rather
-# than pip; the KDE installer makes them visible inside the virtual environment.
+# GStreamer and PySide6 are provided by Arch Linux system packages.
 try:
     import gi
     gi.require_version('Gst', '1.0')
