@@ -15,6 +15,8 @@ cd simple-audio-recorder
 
 Run **Simple Audio Recorder** from KDE's launcher or `~/.local/share/simple-audio-recorder/launch.sh`. No pip or Python virtual environment required. The scripts install only to your user account; system packages must be installed separately.
 
+Long recordings are finalized in the background after **Save**. When finished, a filename dialog suggests `YYYY-MM-DD_HH-MM-SS_` so you can add a descriptive name. Cancel keeps the original recording; existing files are never overwritten.
+
 ## Uninstall
 
 ```bash
@@ -23,4 +25,4 @@ Run **Simple Audio Recorder** from KDE's launcher or `~/.local/share/simple-audi
 
 Recordings and settings are preserved. **X** hides the application to the tray; **Quit** in the tray menu exits.
 
-**Version 1.2.0** · [Repository](https://github.com/sgrue/simple-audio-recorder) · [Issues](https://github.com/sgrue/simple-audio-recorder/issues)
+**Version 1.2.2** · [Repository](https://github.com/sgrue/simple-audio-recorder) · [Issues](https://github.com/sgrue/simple-audio-recorder/issues)

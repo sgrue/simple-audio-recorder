@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.2"
 
 import datetime as dt
 import math
@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QUrl, QThread, Signal
 
 # GStreamer and PySide6 are provided by Arch Linux system packages.
 try:
@@ -28,7 +28,7 @@ except (ImportError, ValueError) as error:
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QInputDialog,
     QSystemTrayIcon, QVBoxLayout, QWidget, QFrame, QScrollArea, QSizePolicy, QDialog,
 )
 
@@ -386,6 +386,24 @@ class GstCapture:
         self.pipeline.set_state(Gst.State.NULL)
 
 
+class FinalizeWorker(QThread):
+    """Finalize an encoder without blocking Qt's event loop."""
+    completed = Signal(str)
+
+    def __init__(self, capture, parent=None):
+        super().__init__(parent)
+        self.capture = capture
+
+    def run(self):
+        try:
+            # A paused pipeline must be running to process EOS.
+            self.capture.resume()
+            self.capture.finish()
+            self.completed.emit('')
+        except Exception as exc:
+            self.completed.emit(str(exc))
+
+
 class SimpleAudioRecorder(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -402,7 +420,10 @@ class SimpleAudioRecorder(QMainWindow):
         self.recorded = 0.0
         self.started_at = None
         self.target = None
+        self.recording_stamp = None
         self.finalizing = False
+        self.finalize_worker = None
+        self.quit_after_save = False
         self.allow_exit = False
         self.received_meter_samples = False
         self.last_level_time = None
@@ -818,6 +839,7 @@ class SimpleAudioRecorder(QMainWindow):
         try:
             Path(self.directory).mkdir(parents=True, exist_ok=True)
             self.recorded = 0.0
+            self.recording_stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
             self.level_history.reset()
             self.received_meter_samples = False
             self.last_level_time = None
@@ -863,19 +885,80 @@ class SimpleAudioRecorder(QMainWindow):
             return
         self.finalizing = True
         self.state = 'saving'
+        if self.started_at is not None:
+            self.recorded += time.monotonic() - self.started_at
+            self.started_at = None
+        self.status.setText('Saving recording…')
+        self.signal_status.setText('Finalizing audio file. Do not exit.')
         self.update_controls()
-        QApplication.processEvents()
+        # Do not call GStreamer finalize or set_state(NULL) on the GUI thread.
+        self.finalize_worker = FinalizeWorker(self.capture, self)
+        self.finalize_worker.completed.connect(self._finalized)
+        self.finalize_worker.start()
+
+    def choose_saved_name(self, recording):
+        """Rename only after EOS and file closure; Cancel keeps the completed file."""
+        recording = recording.resolve()
+        suggestion = self.recording_stamp or dt.datetime.now().strftime('%Y-%m-%d_%H-%M-%S_')
+        # Saving from the tray should make the naming prompt visible in KDE.
+        if not self.isVisible():
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        while True:
+            dialog = QInputDialog(self)
+            dialog.setWindowTitle('Name recording')
+            dialog.setLabelText('Filename (without extension):')
+            dialog.setInputMode(QInputDialog.InputMode.TextInput)
+            dialog.setTextValue(suggestion)
+            dialog.setOkButtonText('Save filename')
+            dialog.setCancelButtonText('Keep original name')
+            dialog.resize(390, dialog.sizeHint().height())
+            dialog.lineEdit().setCursorPosition(len(suggestion))
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return recording
+            stem = dialog.textValue().strip()
+            suffix = recording.suffix
+            if stem.lower().endswith(suffix.lower()):
+                stem = stem[:-len(suffix)].strip()
+            if not stem or stem in ('.', '..') or '/' in stem or '\\' in stem or '\x00' in stem:
+                QMessageBox.warning(self, 'Invalid filename',
+                                    'Choose a name without slashes or directory components.')
+                suggestion = stem or suggestion
+                continue
+            chosen = recording.with_name(stem + suffix)
+            if chosen == recording:
+                return recording
+            if chosen.exists():
+                QMessageBox.warning(self, 'Filename already exists',
+                                    'A recording with that name already exists. Choose another name.')
+                suggestion = stem
+                continue
+            try:
+                recording.rename(chosen)
+            except OSError as exc:
+                QMessageBox.warning(self, 'Could not rename recording',
+                                    f'{exc}\n\nThe recording is safely saved as {recording.name}.')
+                return recording
+            return chosen
+
+    def _finalized(self, failure):
+        # The worker owns the GStreamer pipeline until it has fully stopped.
+        if self.finalize_worker is not None:
+            worker = self.finalize_worker
+            self.finalize_worker = None
+            worker.wait()
+            worker.deleteLater()
+        self.capture = None
         try:
-            if self.started_at is not None:
-                self.recorded += time.monotonic() - self.started_at
-                self.started_at = None
-            # Resume first so even a paused pipeline can process EOS.
-            self.capture.resume()
-            self.capture.finish()
+            if failure:
+                raise RuntimeError(failure)
             if not self.target.exists() or self.target.stat().st_size < 128:
-                raise RuntimeError('No usable recording was saved. Check the selected audio source.')
+                raise RuntimeError('No usable recording was saved. Check the audio source.')
             self.clock.setText('00:00:00')
             self.last_saved = self.target.resolve()
+            self.last_saved = self.choose_saved_name(self.last_saved)
+            self.target = self.last_saved
             self.saved_name.setText('Last recording')
             self.saved_name.setToolTip(f'Last saved recording: {self.last_saved.name}')
             self.saved_row.show()
@@ -883,13 +966,17 @@ class SimpleAudioRecorder(QMainWindow):
             self.suggest_filename()
             self.signal_status.setText('Recording saved')
         except Exception as exc:
+            self.quit_after_save = False
+            self.status.setText('Could not finalize recording')
             QMessageBox.critical(self, 'Could not save recording',
-                f'{exc}\n\nOutput file (if created): {self.target}')
+                f'{exc}\n\nDo not delete the partial recording. File: {self.target}')
         finally:
-            self.cleanup()
             self.state = 'idle'
             self.finalizing = False
             self.update_controls()
+        if self.quit_after_save:
+            self.quit_after_save = False
+            QTimer.singleShot(0, self.quit_app)
 
     def open_saved_folder(self):
         if self.last_saved is not None:
@@ -927,6 +1014,8 @@ class SimpleAudioRecorder(QMainWindow):
             self.capture = None
 
     def drain_meter_queue(self):
+        if self.state == 'saving':
+            return  # The worker exclusively drains GStreamer's bus during EOS.
         if not self.capture:
             return
         levels = self.capture.poll_messages()
@@ -1049,10 +1138,9 @@ class SimpleAudioRecorder(QMainWindow):
                 QMessageBox.StandardButton.Cancel)
             if choice != QMessageBox.StandardButton.Yes:
                 return False
+            self.quit_after_save = True
             self.stop()
-            # Do not exit if finalization failed: let the user inspect the error.
-            if self.state != 'idle':
-                return False
+            return False  # Quit once finalization has completed successfully.
         return True
 
     def quit_app(self):
@@ -1070,7 +1158,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     window = SimpleAudioRecorder()
     window.show()
-    app.aboutToQuit.connect(lambda: window.cleanup() if window.state == 'idle' else window.stop())
+    app.aboutToQuit.connect(lambda: window.cleanup() if window.state == 'idle' else None)
     return app.exec()
 
 

@@ -40,5 +40,5 @@ rm -f -- "$APP_DIR/requirements.txt" "$APP_DIR/.python-interpreter"
 if [[ -d "$APP_DIR/.venv" && ! -L "$APP_DIR/.venv" ]]; then
   rm -rf -- "$APP_DIR/.venv"
 fi
-printf 'Installed Simple Audio Recorder 1.2.0 to: %s\n' "$APP_DIR"
+printf 'Installed Simple Audio Recorder 1.2.2 to: %s\n' "$APP_DIR"
 printf 'Optional KDE registration: ./install-kde-launcher.sh\n'
