@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.2.2"
+__version__ = "1.2.10"
 
 import datetime as dt
 import math
@@ -28,8 +28,8 @@ except (ImportError, ValueError) as error:
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QInputDialog,
-    QSystemTrayIcon, QVBoxLayout, QWidget, QFrame, QScrollArea, QSizePolicy, QDialog,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QSystemTrayIcon, QVBoxLayout, QWidget, QFrame, QScrollArea, QSizePolicy, QDialog, QDialogButtonBox,
 )
 
 
@@ -269,6 +269,7 @@ class GstCapture:
         self.error = None
         self.eos = False
         self.levels = []
+        self.capture_sources = []
         self._build(mode, microphone, monitor, destination, audio_format, bitrate)
 
     def make(self, factory, name=None):
@@ -289,6 +290,7 @@ class GstCapture:
         source = self.make('pulsesrc', 'capture-' + label)
         source.set_property('device', device)
         source.set_property('do-timestamp', True)
+        self.capture_sources.append((label, source))
         queue_element = self.make('queue')
         converter = self.make('audioconvert')
         resampler = self.make('audioresample')
@@ -369,25 +371,56 @@ class GstCapture:
         return self.levels
 
     def finish(self):
-        # EOS is required to finish OGG page headers and flush MP3 frames.
-        self.pipeline.send_event(Gst.Event.new_eos())
-        deadline = time.monotonic() + 8.0
+        """Ask each live source to finish and wait for EOS at the file sink.
+
+        Sending EOS to the *whole pipeline* can block inside send_event()
+        while GStreamer takes streaming locks on live PulseAudio sources.
+        GstBaseSrc handles EOS requested on the source element and forwards
+        it from its streaming task, allowing audio to drain through the
+        mixer and encoder before the pipeline posts its EOS bus message.
+        """
+        begin = time.monotonic()
+        if not self.capture_sources:
+            raise RuntimeError('No active capture sources')
+        for label, source in self.capture_sources:
+            print(f'[Simple Audio Recorder] Requesting EOS from {label} source',
+                  file=sys.stderr, flush=True)
+            if not source.send_event(Gst.Event.new_eos()):
+                raise RuntimeError(f'GStreamer rejected EOS for {label} source')
+            print(f'[Simple Audio Recorder] {label} source EOS requested in '
+                  f'{time.monotonic() - begin:.2f}s',
+                  file=sys.stderr, flush=True)
+        sent = time.monotonic()
+        deadline = sent + 15.0
         while not self.eos and not self.error and time.monotonic() < deadline:
             self.poll_messages()
             if not self.eos and not self.error:
                 time.sleep(0.025)
-        if not self.eos and not self.error:
-            self.error = 'Timed out waiting for the encoder to finalize'
-        self.pipeline.set_state(Gst.State.NULL)
         if self.error:
             raise RuntimeError(self.error)
+        if not self.eos:
+            raise RuntimeError('Timed out waiting for the encoder to finalize; '
+                               'the partial recording was preserved')
+        print(f'[Simple Audio Recorder] EOS request: {sent - begin:.2f}s; '
+              f'encoder EOS: {time.monotonic() - sent:.2f}s',
+              file=sys.stderr, flush=True)
+
+    def shutdown(self):
+        """Release capture devices after encoder finalization (may block)."""
+        begin = time.monotonic()
+        self.pipeline.set_state(Gst.State.NULL)
+        print(f'[Simple Audio Recorder] GStreamer device shutdown: '
+              f'{time.monotonic() - begin:.2f}s', file=sys.stderr)
 
     def abort(self):
         self.pipeline.set_state(Gst.State.NULL)
 
 
 class FinalizeWorker(QThread):
-    """Finalize an encoder without blocking Qt's event loop."""
+    """Publish the completed recording as soon as the encoder reaches EOS.
+
+    Keep potentially slow PulseAudio device shutdown outside the UI thread.
+    """
     completed = Signal(str)
 
     def __init__(self, capture, parent=None):
@@ -399,19 +432,31 @@ class FinalizeWorker(QThread):
             # A paused pipeline must be running to process EOS.
             self.capture.resume()
             self.capture.finish()
-            self.completed.emit('')
         except Exception as exc:
             self.completed.emit(str(exc))
+        else:
+            # EOS on the pipeline bus confirms that the writer has finished.
+            # On Linux a finalized file can be renamed while the old filesink
+            # descriptor is still open; shutdown continues in this worker.
+            self.completed.emit('')
+        finally:
+            try:
+                self.capture.shutdown()
+            except Exception as exc:
+                print(f'[Simple Audio Recorder] Cleanup warning: {exc}',
+                      file=sys.stderr)
 
 
 class SimpleAudioRecorder(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings('SimpleAudioRecorder', 'SimpleAudioRecorder')
+        self.settings.remove('bitrate')
+        self.settings.remove('bitrate_default_96_v127')
         # Import existing QuietRec preferences when upgrading from v9.
         if self.settings.value('directory') is None:
             old_settings = QSettings('QuietRec', 'QuietRec')
-            for key in ('directory', 'mode', 'format', 'bitrate', 'mic_source'):
+            for key in ('directory', 'mode', 'format', 'mic_source'):
                 value = old_settings.value(key)
                 if value is not None:
                     self.settings.setValue(key, value)
@@ -423,6 +468,8 @@ class SimpleAudioRecorder(QMainWindow):
         self.recording_stamp = None
         self.finalizing = False
         self.finalize_worker = None
+        self.cleanup_workers = set()
+        self.quit_when_cleanup_done = False
         self.quit_after_save = False
         self.allow_exit = False
         self.received_meter_samples = False
@@ -522,13 +569,13 @@ class SimpleAudioRecorder(QMainWindow):
         section = QLabel('SAVE AS')
         section.setObjectName('section')
         savelayout.addWidget(section)
-        filename_label = QLabel('Filename')
+        filename_label = QLabel('Temporary filename')
         filename_label.setObjectName('fieldLabel')
         savelayout.addWidget(filename_label)
-        self.filename = QLineEdit()
-        self.filename.setPlaceholderText('Recording_YYYY-MM-DD_HH-MM-SS')
-        self.filename.setToolTip('Enter a filename without an extension')
-        savelayout.addWidget(self.filename)
+        self.temporary_filename = QLabel()
+        self.temporary_filename.setObjectName('subtitle')
+        self.temporary_filename.setToolTip('Automatically assigned when recording starts. You can rename the completed file after Save.')
+        savelayout.addWidget(self.temporary_filename)
         formatrow = QHBoxLayout()
         formatrow.setSpacing(6)
         self.output = QComboBox()
@@ -622,12 +669,13 @@ class SimpleAudioRecorder(QMainWindow):
         self.saved_row.hide()
         # Fixed control heights avoid a Qt/KDE style-sheet size-hint mismatch:
         # without this, successive combo-box texts can paint over nearby labels.
-        for field in (self.mode, self.mic, self.output, self.bitrate, self.filename):
+        for field in (self.mode, self.mic, self.output, self.bitrate):
             field.setFixedHeight(30)
             field.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for field in (self.mode, self.mic, self.output, self.bitrate):
             field.setMaxVisibleItems(12)
         self.mode.currentIndexChanged.connect(self.update_controls)
+        self.output.currentIndexChanged.connect(self.suggest_filename)
 
         self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
         self.tray = None
@@ -654,7 +702,8 @@ class SimpleAudioRecorder(QMainWindow):
         self.folder.setText(self.directory)
         self.mode.setCurrentIndex(max(0, self.mode.findData(self.settings.value('mode', 'mic'))))
         self.output.setCurrentIndex(max(0, self.output.findData(self.settings.value('format', 'mp3'))))
-        self.bitrate.setCurrentIndex(max(0, self.bitrate.findData(int(self.settings.value('bitrate', 192)))))
+        # Always start at 96 kbps. Other selections apply only to this session.
+        self.bitrate.setCurrentIndex(self.bitrate.findData(96))
         self.refresh_sources()
         self.suggest_filename()
         self.update_controls()
@@ -714,18 +763,9 @@ class SimpleAudioRecorder(QMainWindow):
         dialog.exec()
 
     def suggest_filename(self):
-        """Suggest a new unique recording name without overwriting custom edits mid-session."""
-        self.filename.setText(dt.datetime.now().strftime('Recording_%Y-%m-%d_%H-%M-%S'))
-
-    def requested_stem(self):
-        """Return a safe user-selected basename (no directories or alternate suffixes)."""
-        name = self.filename.text().strip()
-        suffix = '.' + self.output.currentData()
-        if name.lower().endswith(suffix):
-            name = name[:-len(suffix)].strip()
-        if not name or name in ('.', '..') or '/' in name or '\\' in name or '\x00' in name:
-            raise ValueError('Enter a filename without slashes or directory components.')
-        return name
+        """Display a temporary filename; the final name is chosen after Save."""
+        timestamp = dt.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+        self.temporary_filename.setText(f'Recording_{timestamp}.{self.output.currentData()}')
 
     def refresh_sources(self):
         mic_prev = self.mic.currentData() or self.settings.value('mic_source', '')
@@ -756,7 +796,6 @@ class SimpleAudioRecorder(QMainWindow):
         self.mic.setEnabled(not active and mode in ('mic', 'both'))
         self.refresh_button.setEnabled(not active)
         self.output.setEnabled(not active)
-        self.filename.setEnabled(not active)
         self.bitrate.setEnabled(not active)
         self.delete_btn.setEnabled(not active)
         self.start_btn.setEnabled(not active)
@@ -799,6 +838,32 @@ class SimpleAudioRecorder(QMainWindow):
         screen = self.screen() or QApplication.primaryScreen()
         if screen:
             preferred = min(preferred, max(225, screen.availableGeometry().height() - 70))
+        # A scroll area's old viewport height can temporarily influence Qt's
+        # size hints, especially after closing the modal filename dialog.
+        # Compute a minimum from the *visible* setup widgets so the last-recording
+        # actions are never clipped when returning from the recording view.
+        if self.state == 'idle':
+            items = [self.content_root.layout().itemAt(i)
+                     for i in range(self.content_root.layout().count())]
+            visible_heights = []
+            for item in items:
+                widget = item.widget()
+                if widget is not None:
+                    if not widget.isHidden():
+                        visible_heights.append(widget.sizeHint().height())
+                elif item.layout() is not None:
+                    # The recording controls occupy one row, whether the
+                    # Record button or the Pause/Save buttons are visible.
+                    visible_heights.append(max(36, item.layout().sizeHint().height()))
+            margins = self.content_root.layout().contentsMargins()
+            needed = (sum(visible_heights)
+                      + max(0, len(visible_heights) - 1) * self.content_root.layout().spacing()
+                      + margins.top() + margins.bottom() + 8)
+            if screen:
+                needed = min(needed, max(225, screen.availableGeometry().height() - 70))
+            preferred = max(preferred, needed)
+        # Releasing the dynamic minimum when recording allows the compact view.
+        self.setMinimumHeight(205)
         self.resize(self.width(), preferred)
 
     def pick_folder(self):
@@ -845,14 +910,14 @@ class SimpleAudioRecorder(QMainWindow):
             self.last_level_time = None
             self.last_rms = 0.0
             extension = self.output.currentData()
-            stem = self.requested_stem()
+            stem = 'Recording_' + self.recording_stamp.rstrip('_')
             self.target = Path(self.directory) / f'{stem}.{extension}'
             seq = 2
             while self.target.exists():
                 self.target = Path(self.directory) / f'{stem}_{seq}.{extension}'
                 seq += 1
+            self.temporary_filename.setText(self.target.name)
             for key, value in [('mode', self.mode.currentData()), ('format', extension),
-                               ('bitrate', self.bitrate.currentData()),
                                ('mic_source', self.mic.currentData()),
                                ('system_source', '__default_output__')]:
                 self.settings.setValue(key, value)
@@ -888,36 +953,50 @@ class SimpleAudioRecorder(QMainWindow):
         if self.started_at is not None:
             self.recorded += time.monotonic() - self.started_at
             self.started_at = None
+        self.saving_started_at = time.monotonic()
         self.status.setText('Saving recording…')
         self.signal_status.setText('Finalizing audio file. Do not exit.')
         self.update_controls()
         # Do not call GStreamer finalize or set_state(NULL) on the GUI thread.
         self.finalize_worker = FinalizeWorker(self.capture, self)
         self.finalize_worker.completed.connect(self._finalized)
+        self.finalize_worker.finished.connect(self._cleanup_finished)
+        self.cleanup_workers.add(self.finalize_worker)
         self.finalize_worker.start()
 
     def choose_saved_name(self, recording):
-        """Rename only after EOS and file closure; Cancel keeps the completed file."""
+        """Offer a final name after finalization. Cancellation preserves the audio file."""
         recording = recording.resolve()
         suggestion = self.recording_stamp or dt.datetime.now().strftime('%Y-%m-%d_%H-%M-%S_')
-        # Saving from the tray should make the naming prompt visible in KDE.
         if not self.isVisible():
             self.showNormal()
             self.raise_()
             self.activateWindow()
         while True:
-            dialog = QInputDialog(self)
+            dialog = QDialog(self)
             dialog.setWindowTitle('Name recording')
-            dialog.setLabelText('Filename (without extension):')
-            dialog.setInputMode(QInputDialog.InputMode.TextInput)
-            dialog.setTextValue(suggestion)
-            dialog.setOkButtonText('Save filename')
-            dialog.setCancelButtonText('Keep original name')
-            dialog.resize(390, dialog.sizeHint().height())
-            dialog.lineEdit().setCursorPosition(len(suggestion))
+            dialog.setStyleSheet(STYLE)
+            form = QVBoxLayout(dialog)
+            form.setContentsMargins(15, 14, 15, 14)
+            form.setSpacing(9)
+            form.addWidget(QLabel('Filename (without extension):'))
+            editor = QLineEdit(suggestion, dialog)
+            editor.setFixedHeight(34)
+            editor.setToolTip('Add a description after the timestamp, or edit the whole filename.')
+            form.addWidget(editor)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                       QDialogButtonBox.StandardButton.Cancel)
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Save filename')
+            buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('Keep original name')
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            form.addWidget(buttons)
+            dialog.setMinimumWidth(390)
+            editor.setFocus()
+            editor.setCursorPosition(len(suggestion))
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return recording
-            stem = dialog.textValue().strip()
+            stem = editor.text().strip()
             suffix = recording.suffix
             if stem.lower().endswith(suffix.lower()):
                 stem = stem[:-len(suffix)].strip()
@@ -929,53 +1008,97 @@ class SimpleAudioRecorder(QMainWindow):
             chosen = recording.with_name(stem + suffix)
             if chosen == recording:
                 return recording
+            overwrite = False
             if chosen.exists():
-                QMessageBox.warning(self, 'Filename already exists',
-                                    'A recording with that name already exists. Choose another name.')
-                suggestion = stem
-                continue
+                prompt = QMessageBox(self)
+                prompt.setIcon(QMessageBox.Icon.Warning)
+                prompt.setWindowTitle('Recording already exists')
+                prompt.setText(f'A recording named "{chosen.name}" already exists.')
+                prompt.setInformativeText(
+                    'Overwriting will permanently replace the existing recording. '
+                    'The recording you just made is safe until you confirm.')
+                replace_button = prompt.addButton('Overwrite', QMessageBox.ButtonRole.DestructiveRole)
+                another_button = prompt.addButton('Choose another name', QMessageBox.ButtonRole.AcceptRole)
+                keep_button = prompt.addButton('Keep original', QMessageBox.ButtonRole.RejectRole)
+                prompt.setDefaultButton(another_button)
+                prompt.setEscapeButton(keep_button)
+                prompt.exec()
+                if prompt.clickedButton() is keep_button:
+                    return recording
+                if prompt.clickedButton() is not replace_button:
+                    suggestion = stem
+                    continue
+                overwrite = True
             try:
-                recording.rename(chosen)
+                # os.replace atomically replaces an existing destination on the
+                # same filesystem. The freshly recorded file stays intact if
+                # this operation fails. Never overwrite without confirmation.
+                if overwrite:
+                    os.replace(recording, chosen)
+                else:
+                    recording.rename(chosen)
             except OSError as exc:
                 QMessageBox.warning(self, 'Could not rename recording',
-                                    f'{exc}\n\nThe recording is safely saved as {recording.name}.')
+                                    f'{exc}\n\nThe recording remains saved as {recording.name}.')
                 return recording
             return chosen
 
     def _finalized(self, failure):
-        # The worker owns the GStreamer pipeline until it has fully stopped.
-        if self.finalize_worker is not None:
-            worker = self.finalize_worker
-            self.finalize_worker = None
-            worker.wait()
-            worker.deleteLater()
+        # EOS has reached the filesink: the encoded file is now finalized.
+        # Do not wait for pipeline.set_state(NULL) here: on some PulseAudio
+        # setups releasing capture devices takes minutes. The worker finishes
+        # that shutdown separately, and is retained until QThread.finished.
+        self.finalize_worker = None
         self.capture = None
+        self.quit_after_save = self.quit_after_save and not bool(failure)
         try:
             if failure:
                 raise RuntimeError(failure)
             if not self.target.exists() or self.target.stat().st_size < 128:
                 raise RuntimeError('No usable recording was saved. Check the audio source.')
-            self.clock.setText('00:00:00')
-            self.last_saved = self.target.resolve()
-            self.last_saved = self.choose_saved_name(self.last_saved)
-            self.target = self.last_saved
-            self.saved_name.setText('Last recording')
-            self.saved_name.setToolTip(f'Last saved recording: {self.last_saved.name}')
-            self.saved_row.show()
-            self.status.setText('Recording saved')
-            self.suggest_filename()
-            self.signal_status.setText('Recording saved')
         except Exception as exc:
             self.quit_after_save = False
             self.status.setText('Could not finalize recording')
             QMessageBox.critical(self, 'Could not save recording',
                 f'{exc}\n\nDo not delete the partial recording. File: {self.target}')
+        else:
+            self.clock.setText('00:00:00')
+            # A completed file is safe even if the optional naming UI misbehaves.
+            self.last_saved = self.target.resolve()
+            self.saved_name.setText('Last recording')
+            self.saved_row.show()
+            self.status.setText('Recording saved')
+            try:
+                self.last_saved = self.choose_saved_name(self.last_saved)
+            except Exception as exc:
+                QMessageBox.warning(self, 'Recording saved',
+                                    f'Your audio is saved at:\n{self.last_saved}\n\n'
+                                    f'It could not be renamed: {exc}')
+            self.target = self.last_saved
+            self.saved_name.setToolTip(f'Last saved recording: {self.last_saved.name}')
+            self.suggest_filename()
+            self.signal_status.setText('Recording saved')
         finally:
             self.state = 'idle'
             self.finalizing = False
             self.update_controls()
+            # The modal filename dialog has only just closed. KDE/Qt may not
+            # have applied the new panel geometry by the first queued resize;
+            # repeat once after the event loop settles, without a modal window.
+            QTimer.singleShot(100, self.fit_window_to_content)
         if self.quit_after_save:
             self.quit_after_save = False
+            self.quit_when_cleanup_done = True
+            if not self.cleanup_workers:
+                QTimer.singleShot(0, self.quit_app)
+
+    def _cleanup_finished(self):
+        worker = self.sender()
+        if worker in self.cleanup_workers:
+            self.cleanup_workers.remove(worker)
+            worker.deleteLater()
+        if self.quit_when_cleanup_done and not self.cleanup_workers:
+            self.quit_when_cleanup_done = False
             QTimer.singleShot(0, self.quit_app)
 
     def open_saved_folder(self):
@@ -1028,6 +1151,9 @@ class SimpleAudioRecorder(QMainWindow):
 
     def tick(self):
         self.drain_meter_queue()
+        if self.state == 'saving':
+            elapsed = int(time.monotonic() - self.saving_started_at)
+            self.status.setText(f'Saving recording… {elapsed}s')
         if self.state == 'recording':
             if not self.received_meter_samples:
                 if self.started_at and time.monotonic() - self.started_at > 3:
@@ -1129,6 +1255,14 @@ class SimpleAudioRecorder(QMainWindow):
         if self.finalizing or self.state == 'saving':
             QMessageBox.information(self, 'Saving recording',
                                     'The recording is still being saved. Please try again after it finishes.')
+            return False
+        if self.cleanup_workers:
+            # Keep QThread objects alive while PulseAudio/GStreamer releases
+            # its capture devices. The file is already finalized at EOS.
+            self.quit_when_cleanup_done = True
+            QMessageBox.information(self, 'Recording saved',
+                'The recording has been saved. Audio-device cleanup is still running; '
+                'the application will quit automatically once it finishes.')
             return False
         if self.state in ('recording', 'paused'):
             choice = QMessageBox.question(
