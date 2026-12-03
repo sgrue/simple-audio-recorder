@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.2.10"
+__version__ = "1.2.12"
 
 import datetime as dt
 import math
