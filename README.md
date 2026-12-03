@@ -28,3 +28,10 @@ Recordings use an automatic temporary filename. After **Save**, the encoder fina
 Recordings and settings are preserved. **X** hides the application to the tray; **Quit** in the tray menu exits.
 
 **Version 1.2.10** · [Repository](https://github.com/sgrue/simple-audio-recorder) · [Issues](https://github.com/sgrue/simple-audio-recorder/issues)
+
+## License
+
+Simple Audio Recorder is licensed under the GNU General
+Public License v3.0 or later (GPL-3.0-or-later).
+
+See [LICENSE](LICENSE) for details.
