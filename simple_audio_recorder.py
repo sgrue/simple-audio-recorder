@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Simple Audio Recorder: a small, local Linux recorder for KDE and other desktops."""
 
-__version__ = "1.2.12"
+__version__ = "1.2.13"
 
 import datetime as dt
 import math
@@ -787,6 +787,10 @@ class SimpleAudioRecorder(QMainWindow):
 
     def update_controls(self):
         active = self.state != 'idle'
+        # A completed file can be renamed while the old pipeline is still
+        # shutting down. Never open a second capture of the same PipeWire /
+        # PulseAudio device until that pipeline has fully reached NULL.
+        cleaning_up = bool(self.cleanup_workers)
         mode = self.mode.currentData()
         self.mode.setEnabled(not active)
         self.mic_label.setVisible(mode in ('mic', 'both'))
@@ -798,12 +802,15 @@ class SimpleAudioRecorder(QMainWindow):
         self.output.setEnabled(not active)
         self.bitrate.setEnabled(not active)
         self.delete_btn.setEnabled(not active)
-        self.start_btn.setEnabled(not active)
+        self.start_btn.setEnabled(not active and not cleaning_up)
+        self.start_btn.setToolTip(
+            'Releasing audio devices from the previous recording…'
+            if cleaning_up else '')
         self.pause_btn.setEnabled(self.state in ('recording', 'paused'))
         self.pause_btn.setText('▶  Resume' if self.state == 'paused' else '⏸  Pause')
         self.stop_btn.setEnabled(self.state in ('recording', 'paused'))
         if self.tray:
-            self.record_action.setEnabled(not active)
+            self.record_action.setEnabled(not active and not cleaning_up)
             self.pause_action.setEnabled(self.state in ('recording', 'paused'))
             self.pause_action.setText('Resume' if self.state == 'paused' else 'Pause')
             self.stop_action.setEnabled(self.state in ('recording', 'paused'))
@@ -891,6 +898,14 @@ class SimpleAudioRecorder(QMainWindow):
 
     def start(self):
         if self.state != 'idle':
+            return
+        if self.cleanup_workers:
+            # This also guards against a start triggered via keyboard or tray
+            # before Qt has refreshed the disabled Start action.
+            QMessageBox.information(
+                self, 'Finishing previous recording',
+                'The previous audio pipeline is still releasing its devices. '
+                'Please start the next recording once cleanup has finished.')
             return
         if Gst is None:
             QMessageBox.warning(self, 'GStreamer unavailable',
@@ -1097,6 +1112,9 @@ class SimpleAudioRecorder(QMainWindow):
         if worker in self.cleanup_workers:
             self.cleanup_workers.remove(worker)
             worker.deleteLater()
+        if not self.cleanup_workers and self.state == 'idle':
+            self.update_controls()
+            self.status.setText('Ready')
         if self.quit_when_cleanup_done and not self.cleanup_workers:
             self.quit_when_cleanup_done = False
             QTimer.singleShot(0, self.quit_app)
@@ -1190,7 +1208,8 @@ class SimpleAudioRecorder(QMainWindow):
                 self.status_action.setText(f'{name} · {stamp}')
                 self.tray.setToolTip(f'Simple Audio Recorder — {name} · {stamp}')
         elif self.tray:
-            self.status_action.setText('Ready')
+            self.status_action.setText(
+                'Finishing previous recording…' if self.cleanup_workers else 'Ready')
 
     def tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
